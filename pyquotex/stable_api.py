@@ -259,8 +259,8 @@ class Quotex:
         self.account_is_demo = 0 if balance_mode.upper() == "REAL" else 1
         self.api.change_account(self.account_is_demo)
 
-    def change_time_offset(self, time_offset):
-        return self.api.change_time_offset(time_offset)
+    async def change_time_offset(self, time_offset):
+        return await self.api.change_time_offset(time_offset)
 
     async def edit_practice_balance(self, amount=None):
         self.api.training_balance_edit_request = None

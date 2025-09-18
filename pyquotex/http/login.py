@@ -22,7 +22,7 @@ class Login(Browser):
         self.headers = self.get_headers()
         self.full_url = f"{self.https_base_url}/{api.lang}"
 
-    def get_token(self):
+    async def get_token(self):
         self.headers["Connection"] = "keep-alive"
         self.headers["Accept-Encoding"] = "gzip, deflate, br"
         self.headers["Accept-Language"] = "pt-BR,pt;q=0.8,en-US;q=0.5,en;q=0.3"
@@ -39,7 +39,7 @@ class Login(Browser):
         self.headers["Sec-Fetch-Dest"] = "document"
         self.headers["Sec-Fetch-Mode"] = "navigate"
         self.headers["Dnt"] = "1"
-        self.send_request(
+        await self.send_request(
             "GET",
             f"{self.full_url}/sign-in/modal/"
         )
@@ -65,14 +65,14 @@ class Login(Browser):
             sys.exit()
 
         await asyncio.sleep(1)
-        self.send_request(
+        await self.send_request(
             method="POST",
             url=f"{self.full_url}/sign-in/modal",
             data=data
         )
 
-    def get_profile(self):
-        self.response = self.send_request(
+    async def get_profile(self):
+        self.response = await self.send_request(
             method="GET",
             url=f"{self.full_url}/trade"
         )
@@ -105,8 +105,8 @@ class Login(Browser):
 
         return None, None
 
-    def _get(self):
-        return self.send_request(
+    async def _get(self):
+        return await self.send_request(
             method="GET",
             url=f"f{self.full_url}/trade"
         )
@@ -115,7 +115,7 @@ class Login(Browser):
         """Send get request for Quotex API login http resource.
         :returns: The instance of :class:`requests.Response`.
         """
-        self.response = self.send_request(
+        self.response = await self.send_request(
             method="POST",
             url=f"{self.full_url}/sign-in/",
             data=data
@@ -157,7 +157,7 @@ class Login(Browser):
         :returns: The instance of :class:`requests.Response`.
         """
         data = {
-            "_token": self.get_token(),
+            "_token": await self.get_token(),
             "email": username,
             "password": password,
             "remember": 1,
@@ -168,6 +168,6 @@ class Login(Browser):
             print(msg)
             exit(0)
 
-        self.get_profile()
+        await self.get_profile()
 
         return status, msg

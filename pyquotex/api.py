@@ -397,7 +397,7 @@ class QuotexAPI(object):
         return response
 
     async def get_profile(self):
-        user_settings = self.settings.get_settings()
+        user_settings = await self.settings.get_settings()
         self.profile.nick_name = user_settings.get("data")["nickname"]
         self.profile.profile_id = user_settings.get("data")["id"]
         self.profile.demo_balance = float(user_settings.get("data").get("demoBalance", 0))
@@ -414,8 +414,8 @@ class QuotexAPI(object):
         history = await self.get_history(account_type, page_number)
         return history.get("data", {})
 
-    def change_time_offset(self, time_offset):
-        user_settings = self.settings.set_time_offset(time_offset)
+    async def change_time_offset(self, time_offset):
+        user_settings = await self.settings.set_time_offset(time_offset)
         self.profile.offset = user_settings.get("data").get("timeOffset")
         return self.profile
 

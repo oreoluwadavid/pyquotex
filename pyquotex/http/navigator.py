@@ -1,5 +1,7 @@
 import ssl
 import logging
+import asyncio
+from functools import partial
 from requests import Session
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -150,7 +152,8 @@ class Browser(Session):
         except Exception:
             return None
 
-    def send_request(self, method, url, headers=None, **kwargs):
+    async def send_request(self, method, url, headers=None, **kwargs):
+        loop = asyncio.get_running_loop()
         merged_headers = self.headers.copy()
         if headers:
             merged_headers.update(headers)
@@ -158,11 +161,14 @@ class Browser(Session):
         if self.proxies:
             kwargs['proxies'] = self.proxies
 
-        self.response = self.request(
-            method,
-            url,
-            headers=merged_headers,
-            **kwargs
+        request_kwargs = {'headers': merged_headers}
+        request_kwargs.update(kwargs)
+
+        request_func = partial(self.request, method, url, **request_kwargs)
+
+        self.response = await loop.run_in_executor(
+            None,
+            request_func
         )
 
         if self.debug:
