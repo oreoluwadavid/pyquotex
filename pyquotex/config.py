@@ -12,24 +12,34 @@ config = configparser.ConfigParser(interpolation=None)
 
 
 def credentials():
+    email = os.environ.get('QUOTEX_EMAIL')
+    password = os.environ.get('QUOTEX_PASSWORD')
+    if email and password:
+        return email, password
 
     if not config_path.exists():
         config_path.parent.mkdir(exist_ok=True, parents=True)
-        text_settings = (
-            f"[settings]\n"
-            f"email={input('Enter your account email: ')}\n"
-            f"password={input('Enter your account password: ')}\n"
-        )
-        config_path.write_text(text_settings)
+        try:
+            email_input = input('Enter your account email: ')
+            password_input = input('Enter your account password: ')
+            text_settings = (
+                f"[settings]\n"
+                f"email={email_input}\n"
+                f"password={password_input}\n"
+            )
+            config_path.write_text(text_settings)
+        except EOFError:
+            print("To run in non-interactive mode, please set QUOTEX_EMAIL and QUOTEX_PASSWORD environment variables.", file=sys.stderr)
+            sys.exit(1)
 
     config.read(config_path, encoding="utf-8")
 
-    email = config.get("settings", "email")
-    password = config.get("settings", "password")
+    email = config.get("settings", "email", fallback=None)
+    password = config.get("settings", "password", fallback=None)
 
     if not email or not password:
-        print("Email and password cannot be left blank...")
-        sys.exit()
+        print("Email and/or password not found in settings/config.ini and environment variables are not set.", file=sys.stderr)
+        sys.exit(1)
 
     return email, password
 
