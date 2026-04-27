@@ -3,7 +3,7 @@
 ---
 <p align="center">
   <a href="https://github.com/cleitonleonel/pyquotex">
-    <img src="pyquotex.png" alt="pyquotex" width="45%" height="auto">
+    <img src="pyquotex.png" alt="pyquotex" width="350" height="auto" title="PyQuotex"/>
   </a>
 </p>
 <p align="center">
@@ -27,7 +27,14 @@ O **PyQuotex** nasceu como uma biblioteca open-source para facilitar a comunica�
 
 ---
 
-## 🎯 Objetivo da Biblioteca / Library Goal
+## 📘 Sobre el Proyecto (ES)
+
+**PyQuotex** nació como una biblioteca de código abierto para facilitar la comunicación con la plataforma Quotex a
+través de WebSockets. Con el tiempo y debido al uso indebido, se creó una versión privada más segura y robusta.
+
+---
+
+## 🎯 Objetivo da Biblioteca / Library Goal / Objetivo
 
 Prover ferramentas para desenvolvedores integrarem seus sistemas com a plataforma Quotex, permitindo operações automatizadas de forma segura e eficiente.
 
@@ -50,11 +57,20 @@ poetry install
 poetry run python app.py
 ```
 
-### 2. Ou instale diretamente no seu projeto com Poetry:
-
 ```bash
 poetry add git+https://github.com/cleitonleonel/pyquotex.git
 ```
+
+### 3. Otimização de Performance (Opcional)
+
+Para melhor performance no processamento de dados (recomendado para uso em servidores), você pode instalar a biblioteca
+com suporte ao `orjson`:
+
+```bash
+poetry add "pyquotex[fast] @ git+https://github.com/cleitonleonel/pyquotex.git"
+```
+
+*Nota: No Termux (Android), recomendamos usar a instalação padrão sem `orjson` para evitar erros de compilação.*
 
 ### 2.1. Instale com um comando no Termux (Android):
 
@@ -62,18 +78,6 @@ poetry add git+https://github.com/cleitonleonel/pyquotex.git
 curl -sSL https://raw.githubusercontent.com/cleitonleonel/pyquotex/refs/heads/master/run_in_termux.sh | sh
 ```
 
-### 3. Requisitos adicionais
-Se você encontrar um erro relacionado ao `playwright install` ao usar esta biblioteca, siga os passos abaixo para resolver o problema.
-
-### Instalar navegadores do Playwright
-Certifique-se de que o Playwright e os navegadores compatíveis estejam instalados.
-
-![playwright_info.png](playwright_info.png)
-
-```bash
-playwright install
-```
----
 
 ## 🧪 Exemplo de uso
 
@@ -83,27 +87,59 @@ from pyquotex.stable_api import Quotex
 client = Quotex(
   email="your_email",
   password="your_password",
-  lang="pt"  # ou "en"
+  lang="pt"  # ou "en", "es"
 )
 
 await client.connect()
 print(await client.get_balance())
+
+# Usar conta de torneio / Use tournament account
+from pyquotex.utils.account_type import AccountType
+await client.change_account(AccountType.DEMO, tournament_id=1)
+
+# Buscar histórico profundo paralelo / Fetch parallel deep history
+# ⚠️ CUIDADO: O uso excessivo de workers (> 10) pode causar banimento!
+# ⚠️ WARNING: Excessive workers (> 10) may lead to a ban!
+# ⚠️ ADVERTENCIA: ¡El uso excesivo de workers (> 10) puede causar baneo!
+# Recomendado: 2-5 workers.
+candles = await client.get_historical_candles("EURUSD", amount_of_seconds=86400, period=60, max_workers=5)
+
 await client.close()
 ```
 
 ---
 
-## 💡 Recursos Principais
+## 💡 Recursos Principais / Main Features / Funciones Principales
 
-| Função                     | Descrição                              |
-| -------------------------- | -------------------------------------- |
-| `connect()`                | Conecta via WebSocket com reconexão    |
-| `get_balance()`            | Retorna o saldo da conta               |
-| `buy_simple()`             | Realiza uma operação de compra simples |
-| `buy_and_check_win()`      | Compra e verifica o resultado          |
-| `get_candle()`             | Retorna candles históricos             |
-| `get_realtime_sentiment()` | Sentimento em tempo real do ativo      |
-| `balance_refill()`         | Recarrega a conta demo                 |
+| Função                     | PT-BR                           | EN                        | ES                              |
+|----------------------------|---------------------------------|---------------------------|---------------------------------|
+| `connect()`                | Conecta via WebSocket           | Connects via WebSocket    | Conecta vía WebSocket           |
+| `get_balance()`            | Retorna o saldo da conta        | Returns account balance   | Retorna el saldo                |
+| `buy()`                    | Realiza uma operação            | Places a trade            | Realiza una operación           |
+| `get_candles()`            | Retorna candles recentes        | Returns recent candles    | Retorna velas recientes         |
+| `get_historical_candles()` | **Histórico profundo paralelo** | **Parallel deep history** | **Historial profundo paralelo** |
+| `get_realtime_sentiment()` | Sentimento em tempo real        | Real-time sentiment       | Sentimiento en tiempo real      |
+| `change_account()`         | Alterna entre Real e Demo       | Switch Real/Demo          | Cambiar entre Real/Demo         |
+| `state.status`             | Status do WebSocket (Enum)      | WebSocket Status (Enum)   | Estado del WebSocket (Enum)     |
+| `state.auth_status`        | Status da Autenticação (Enum)   | Auth Status (Enum)        | Estado de Autenticación (Enum)  |
+
+---
+
+## 🏗️ Gestão de Estado e Eventos / State & Event Management
+
+O PyQuotex utiliza um sistema moderno de Enums e Eventos para controle de conexão:
+
+```python
+from pyquotex.global_value import WebsocketStatus, AuthStatus
+
+# Verificar status via Enum
+if client.api.state.status == WebsocketStatus.CONNECTED:
+    print("Conectado!")
+
+# Aguardar eventos de mudança de estado
+await client.api.event_registry.wait_event("status_changed")
+await client.api.event_registry.wait_event("auth_changed")
+```
 
 ---
 
@@ -141,7 +177,7 @@ Uma versão privada está disponível com recursos adicionais, estabilidade apri
 
 ## 📞 Contato
 
-* Telegram: [@cleitonleonel](https://t.me/cleitonleonel)
+* Telegram: [cleitonlc](https://t.me/cleitonlc)
 * GitHub: [cleitonleonel](https://github.com/cleitonleonel)
 * LinkedIn: [Cleiton Leonel](https://www.linkedin.com/in/cleiton-leonel-creton-331138167/)
 

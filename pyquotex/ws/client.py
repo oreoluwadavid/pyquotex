@@ -1,189 +1,113 @@
-"""Module for Quotex websocket."""
-import json
-import time
+"""Async WebSocket client using a websockets library for Quotex API."""
 import logging
-import websocket
-from .. import global_value
+from typing import Any
+
+import websockets
+from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 
 logger = logging.getLogger(__name__)
 
 
-class WebsocketClient(object):
-    """Class for work with Quotex API websocket."""
+class WebsocketClient:
+    """Pure async WebSocket client — no threads, no blocking."""
 
-    def __init__(self, api):
+    def __init__(self, api: Any):
         """
-        :param api: The instance of :class:`QuotexAPI
-            <pyquotex.api.QuotexAPI>`.
-        trace_ws: Enables and disable `enableTrace` in WebSocket Client.
+        Initializes the WebSocket client.
+
+        Args:
+            api (QuotexAPI): The API instance this client belongs to.
         """
         self.api = api
-        self.headers = {
-            "User-Agent": self.api.session_data.get("user_agent"),
-            "Origin": self.api.https_url,
-            "Host": f"ws2.{self.api.host}",
-        }
+        self.state = api.state
+        self._ws: websockets.WebSocketClientProtocol | None = None
 
-        websocket.enableTrace(self.api.trace_ws)
-        self.wss = websocket.WebSocketApp(
-            self.api.wss_url,
-            on_message=self.on_message,
-            on_error=self.on_error,
-            on_close=self.on_close,
-            on_open=self.on_open,
-            on_ping=self.on_ping,
-            on_pong=self.on_pong,
-            header=self.headers,
-            # cookie=self.api.cookies
-        )
+    @property
+    def wss(self) -> "WebsocketClient":
+        """
+        Returns the low-level WebSocket instance wrapper.
 
-    def on_message(self, wss, message):
-        """Method to process websocket messages."""
-        global_value.ssl_Mutual_exclusion = True
-        current_time = time.localtime()
-        if current_time.tm_sec in [0, 5, 10, 15, 20, 30, 40, 50]:
-            self.wss.send('42["tick"]')
-        try:
-            if "authorization/reject" in str(message):
-                print("Token rejected, making automatic reconnection.")
-                logger.debug("Token rejected, making automatic reconnection.")
-                global_value.check_rejected_connection = 1
-            elif "s_authorization" in str(message):
-                global_value.check_accepted_connection = 1
-                global_value.check_rejected_connection = 0
-            elif "instruments/list" in str(message):
-                global_value.started_listen_instruments = True
+        Returns:
+            WebsocketClient: self.
+        """
+        return self
 
+    async def send(self, data: str) -> None:
+        """Send data through the websocket connection.
+
+        Fully async — must be awaited. Handles connection state checks
+        and logs errors instead of silently dropping messages.
+        """
+        if self._ws and self._ws.state is State.OPEN:
             try:
-                message = message[1:].decode()
-                logger.debug(message)
-                message = json.loads(message)
-                self.api.wss_message = message
-                if "call" in str(message) or 'put' in str(message):
-                    self.api.instruments = message
-                if isinstance(message, dict):
-                    if message.get("signals"):
-                        time_in = message.get("time")
-                        for i in message["signals"]:
-                            try:
-                                self.api.signal_data[i[0]] = {}
-                                self.api.signal_data[i[0]][i[2]] = {}
-                                self.api.signal_data[i[0]][i[2]]["dir"] = i[1][0]["signal"]
-                                self.api.signal_data[i[0]][i[2]]["duration"] = i[1][0]["timeFrame"]
-                            except:
-                                self.api.signal_data[i[0]] = {}
-                                self.api.signal_data[i[0]][time_in] = {}
-                                self.api.signal_data[i[0]][time_in]["dir"] = i[1][0][1]
-                                self.api.signal_data[i[0]][time_in]["duration"] = i[1][0][0]
-                    elif message.get("liveBalance") or message.get("demoBalance"):
-                        self.api.account_balance = message
-                    elif message.get("position"):
-                        self.api.top_list_leader = message
-                    elif len(message) == 1 and message.get("profit", -1) > -1:
-                        self.api.profit_today = message
-                    elif message.get("index"):
-                        self.api.historical_candles = message
-                        self.api.timesync.server_timestamp = message.get("closeTimestamp")
-                    if message.get("pending"):
-                        self.api.pending_successful = message
-                        self.api.pending_id = message["pending"]["ticket"]
-                    elif message.get("id") and not message.get("ticket"):
-                        self.api.buy_successful = message
-                        self.api.buy_id = message["id"]
-                        self.api.timesync.server_timestamp = message.get("closeTimestamp")
-                    elif message.get("ticket") and not message.get("id"):
-                        self.api.sold_options_respond = message
-                    elif message.get("deals"):
-                        for get_m in message["deals"]:
-                            self.api.profit_in_operation = get_m["profit"]
-                            get_m["win"] = True if message["profit"] > 0 else False
-                            get_m["game_state"] = 1
-                            self.api.listinfodata.set(
-                                get_m["win"],
-                                get_m["game_state"],
-                                get_m["id"]
-                            )
-                    elif message.get("isDemo") and message.get("balance"):
-                        self.api.training_balance_edit_request = message
-                    elif message.get("error"):
-                        global_value.websocket_error_reason = message.get("error")
-                        global_value.check_websocket_if_error = True
-                        if global_value.websocket_error_reason == "not_money":
-                            self.api.account_balance = {"liveBalance": 0}
-                    elif not message.get("list") == []:
-                        self.api.wss_message = message
-            except:
-                pass
+                await self._ws.send(data)
+                logger.debug("Sent: %s", data)
+            except ConnectionClosed as e:
+                logger.warning("Cannot send, connection closed: %s", e)
+            except Exception as e:
+                logger.error("Error sending WebSocket message: %s", e)
 
-            if str(message) == "41":
-                logger.info("Disconnection event triggered by the platform, causing automatic reconnection.")
-                global_value.check_websocket_if_connect = 0
-            if "51-" in str(message):
-                self.api._temp_status = str(message)
-            elif self.api._temp_status == """451-["settings/list",{"_placeholder":true,"num":0}]""":
-                self.api.settings_list = message
-                self.api._temp_status = ""
-            elif self.api._temp_status == """451-["history/list/v2",{"_placeholder":true,"num":0}]""":
-                if message.get("asset") == self.api.current_asset:
-                    self.api.candles.candles_data = message["history"]
-                    self.api.candle_v2_data[message["asset"]] = message
-                    self.api.candle_v2_data[message["asset"]]["candles"] = [{
-                        "time": candle[0],
-                        "open": candle[1],
-                        "close": candle[2],
-                        "high": candle[3],
-                        "low": candle[4],
-                        "ticks": candle[5]
-                    } for candle in message["candles"]]
-            elif len(message[0]) == 4:
-                result = {
-                    "time": message[0][1],
-                    "price": message[0][2]
-                }
-                self.api.realtime_price[message[0][0]].append(result)
-                self.api.realtime_candles[self.api.current_asset] = message[0]
-                #print(self.api.realtime_candles)
-            elif len(message[0]) == 2:
-                for i in message:
-                    result = {
-                        "sentiment": {
-                            "sell": 100 - int(i[1]),
-                            "buy": int(i[1])
-                        }
-                    }
-                    self.api.realtime_sentiment[i[0]] = result
-        except:
-            pass
-        global_value.ssl_Mutual_exclusion = False
+    async def run_forever(
+            self,
+            url: str,
+            extra_headers: dict[str, str] | None = None,
+            ssl: Any = None,
+            **kwargs: Any
+    ) -> None:
+        """
+        Connects to the WebSocket and enters a message processing loop.
 
-    def on_error(self, wss, error):
-        """Method to process websocket errors."""
-        logger.error(error)
-        global_value.websocket_error_reason = str(error)
-        global_value.check_websocket_if_error = True
+        Args:
+            url (str): The WebSocket URL.
+            extra_headers (dict, optional): Custom HTTP headers.
+            ssl (SSLContext, optional): SSL context for secure connection.
+        """
+        headers = extra_headers or {}
+        try:
+            async with websockets.connect(
+                url,
+                additional_headers=headers,
+                ssl=ssl,
+                ping_interval=24,
+                ping_timeout=20,
+                max_size=2 ** 23,  # 8MB
+                compression=None,  # disable per-frame compression for speed
+            ) as ws:
+                self._ws = ws
+                await self.api._on_open()
+                async for raw in ws:
+                    await self.api._on_message(raw)
+        except ConnectionClosed as e:
+            # Use newer rcvd/sent attributes to avoid deprecation warnings in websockets 13.1+
+            rcvd = getattr(e, 'rcvd', None)
+            sent = getattr(e, 'sent', None)
+            if rcvd:
+                code = rcvd.code
+                reason = rcvd.reason
+            elif sent:
+                code = sent.code
+                reason = sent.reason
+            else:
+                code = 1006  # Abnormal Closure
+                reason = str(e)
 
-    def on_open(self, wss):
-        """Method to process websocket open."""
-        logger.info("Websocket client connected.")
-        global_value.check_websocket_if_connect = 1
-        asset_name = self.api.current_asset
-        period = self.api.current_period
-        self.wss.send('42["tick"]')
-        self.wss.send('42["indicator/list"]')
-        self.wss.send('42["drawing/load"]')
-        self.wss.send('42["pending/list"]')
-        self.wss.send('42["instruments/update",{"asset":"%s","period":%d}]' % (asset_name, period))
-        self.wss.send('42["depth/follow","%s"]' % asset_name)
-        self.wss.send('42["chart_notification/get"]')
-        self.wss.send('42["tick"]')
+            logger.info("WebSocket closed: code=%s, reason=%s", code, reason)
+            self.api._on_close(code, reason)
+        except Exception as e:
+            logger.error("WebSocket error: %s", e)
+            self.api._on_error(e)
 
-    def on_close(self, wss, close_status_code, close_msg):
-        """Method to process websocket close."""
-        logger.info("Websocket connection closed.")
-        global_value.check_websocket_if_connect = 0
+    async def close(self) -> None:
+        """Close the websocket connection gracefully."""
+        if self._ws and self._ws.state is not State.CLOSED:
+            await self._ws.close()
 
-    def on_ping(self, wss, ping_msg):
-        pass
+    def is_alive(self) -> bool:
+        """
+        Checks if the WebSocket connection is currently active.
 
-    def on_pong(self, wss, pong_msg):
-        self.wss.send("2")
+        Returns:
+            bool: True if connected and open, False otherwise.
+        """
+        return self._ws is not None and self._ws.state is State.OPEN
