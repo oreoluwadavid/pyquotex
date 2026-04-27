@@ -63,6 +63,32 @@ A documentação está organizada nas seguintes seções:
 
 📚 A documentação está disponível aqui [Português](pt/index.md).
 
+### Obter Histórico Profundo (Deep History)
+
+Diferente do `get_candles` padrão que é limitado pelo broker, este método permite buscar grandes quantidades de velas
+retrocedendo no tempo recursivamente.
+
+```python
+# Busca 1 hora de histórico (3600 segundos) para EURUSD (1 min)
+candles = await client.get_historical_candles(
+    asset="EURUSD",
+    amount_of_seconds=3600,
+    period=60
+)
+
+for candle in candles:
+    print(f"Tempo: {candle['time']} | Close: {candle['close']}")
+
+### Torneios (Tournaments)
+
+Para participar de torneios, use o método `change_account` informando o `tournament_id`:
+
+```python
+# Mudar para conta de torneio / Switch to tournament account
+await client.change_account("PRACTICE", tournament_id=12345)
+```
+```
+
 ---
 
 ### 🌟 Attribution | Atribución | Atribuição

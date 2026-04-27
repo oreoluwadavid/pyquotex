@@ -1,624 +1,1030 @@
-import os
-import sys
-import json
-import time
-import random
+#!/usr/bin/env python3
+"""PyQuotex CLI — Fast Quotex trading API client."""
+import argparse
 import asyncio
 import logging
-import argparse
-import pyfiglet
-from pathlib import Path
-from typing import Optional, Tuple, List, Dict, Any, Callable
-from functools import wraps
-import locale
+import sys
+import time
+from datetime import datetime
+from typing import Any, Callable
 
-from pyquotex.expiration import (
-    timestamp_to_date,
-    get_timestamp_days_ago
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import (
+    Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 )
-from pyquotex.utils.processor import (
-    process_candles,
-    get_color,
-    aggregate_candle
-)
+from rich.table import Table
+
 from pyquotex.config import credentials
 from pyquotex.stable_api import Quotex
+from pyquotex.utils.strategy import TripleConfirmationStrategy
 
-__author__ = "Cleiton Leonel Creton"
-__version__ = "1.0.3"
-
-USER_AGENT = "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:109.0) Gecko/20100101 Firefox/119.0"
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler('pyquotex.log')
-    ]
-)
+console = Console()
 logger = logging.getLogger(__name__)
 
-LANGUAGE_MESSAGES = {
-    "pt_BR": {
-        "private_version_ad": (
-            "🌟✨ Esta é a versão COMUNITÁRIA da PyQuotex! ✨🌟\n"
-            "🔐  Desbloqueie todo o poder e recursos extras com a nossa versão PRIVADA.\n"
-            "📤  Para mais funcionalidades e suporte exclusivo, considere uma doação ao projeto.\n"
-            "➡️ Contato para doações e acesso à versão privada: https://t.me/pyquotex/852"
-        )
-    },
-    "en_US": {
-        "private_version_ad": (
-            "🌟✨ This is the COMMUNITY version of PyQuotex! ✨🌟\n"
-            "🔐  Unlock full power and extra features with our PRIVATE version.\n"
-            "📤  For more functionalities and exclusive support, please consider donating to the project.\n"
-            "➡️ Contact for donations and private version access: https://t.me/pyquotex/852"
-        )
-    }
-}
+# Global to track current progress for OTP handling
+current_progress: Progress | None = None
 
 
-def detect_user_language() -> str:
-    """Attempts to detect the user's system language."""
-    try:
-        system_lang = locale.getlocale()[0]
-        if system_lang and system_lang.startswith("pt"):
-            return "pt_BR"
-        return "en_US"
-    except Exception:
-        return "en_US"
-
-
-def ensure_connection(max_attempts: int = 5):
-    """Decorator to ensure connection before executing function."""
-
-    def decorator(func: Callable) -> Callable:
-        @wraps(func)
-        async def wrapper(self, *args, **kwargs):
-            if not self.client:
-                logger.error("Quotex API client not initialized.")
-                raise RuntimeError("Quotex API client not initialized.")
-
-            if await self.client.check_connect():
-                logger.debug("Already connected. Proceeding with operation.")
-                return await func(self, *args, **kwargs)
-
-            logger.info("Establishing connection...")
-            check, reason = await self._connect_with_retry(max_attempts)
-
-            if not check:
-                logger.error(f"Failed to connect after multiple attempts: {reason}")
-                raise ConnectionError(f"Failed to connect: {reason}")
-
-            try:
-                result = await func(self, *args, **kwargs)
-                return result
-            finally:
-                if self.client and await self.client.check_connect():
-                    await self.client.close()
-                    logger.debug("Connection closed after operation.")
-
-        return wrapper
-
-    return decorator
-
-
-class PyQuotexCLI:
-    """PyQuotex CLI application for trading operations."""
-
-    def __init__(self):
-        self.client: Optional[Quotex] = None
-        self.setup_client()
-
-    def setup_client(self):
-        """Initializes the Quotex API client with credentials."""
+async def on_otp(message: str) -> str:
+    """Callback to handle OTP input, pausing progress spinners if active."""
+    if current_progress:
+        current_progress.stop()
         try:
-            email, password = credentials()
-            self.client = Quotex(
-                email=email,
-                password=password,
-                lang="pt"
-            )
-            logger.info("Quotex client initialized successfully.")
-        except Exception as e:
-            logger.error(f"Failed to initialize Quotex client: {e}")
-            raise
-
-    async def _connect_with_retry(self, attempts: int = 5) -> Tuple[bool, str]:
-        """Internal method to attempt connection with retry logic."""
-        logger.info("Attempting to connect to Quotex API...")
-        check, reason = await self.client.connect()
-
-        if not check:
-            for attempt_num in range(1, attempts + 1):
-                logger.warning(f"Connection failed. Attempt {attempt_num} of {attempts}.")
-
-                session_file = Path("session.json")
-                if session_file.exists():
-                    session_file.unlink()
-                    logger.debug("Obsolete session file removed.")
-
-                await asyncio.sleep(2)
-                check, reason = await self.client.connect()
-
-                if check:
-                    logger.info("Reconnected successfully!")
-                    break
-
-            if not check:
-                logger.error(f"Failed to connect after {attempts} attempts: {reason}")
-                return False, reason
-
-        logger.info(f"Connected successfully: {reason}")
-        return check, reason
-
-    def display_banner(self):
-        """Displays the application banner, including the private version ad."""
-        custom_font = pyfiglet.Figlet(font="ansi_shadow")
-        ascii_art = custom_font.renderText("PyQuotex")
-
-        user_lang = detect_user_language()
-        ad_message = LANGUAGE_MESSAGES.get(user_lang, LANGUAGE_MESSAGES["en_US"])["private_version_ad"]
-
-        banner = f"""{ascii_art}
-        Author: {__author__} | Version: {__version__}
-        Use with moderation, because management is everything!
-        Support: cleiton.leonel@gmail.com or +55 (27) 9 9577-2291
-
-        {ad_message}
-
-        """
-        print(banner)
-
-    @ensure_connection()
-    async def test_connection(self) -> None:
-        """Tests the connection to the Quotex API."""
-        logger.info("Running connection test.")
-        is_connected = await self.client.check_connect()
-
-        if is_connected:
-            logger.info("Connection test successful.")
-            print("✅ Connection successful!")
-        else:
-            logger.error("Connection test failed.")
-            print("❌ Connection failed!")
-
-    @ensure_connection()
-    async def get_balance(self) -> None:
-        """Gets the current account balance (practice by default)."""
-        logger.info("Getting account balance.")
-        await self.client.change_account("PRACTICE")
-        balance = await self.client.get_balance()
-        logger.info(f"Current balance: {balance}")
-        print(f"💰 Current Balance: R$ {balance:.2f}")
-
-    @ensure_connection()
-    async def get_profile(self) -> None:
-        """Gets user profile information."""
-        logger.info("Getting user profile.")
-
-        profile = await self.client.get_profile()
-
-        description = (
-            f"\n👤 User Profile:\n"
-            f"Name: {profile.nick_name}\n"
-            f"Demo Balance: R$ {profile.demo_balance:.2f}\n"
-            f"Live Balance: R$ {profile.live_balance:.2f}\n"
-            f"ID: {profile.profile_id}\n"
-            f"Avatar: {profile.avatar}\n"
-            f"Country: {profile.country_name}\n"
-            f"Time Zone: {profile.offset}\n"
-        )
-        logger.info("Profile retrieved successfully.")
-        print(description)
-
-    @ensure_connection()
-    async def buy_simple(self, amount: float = 50, asset: str = "EURUSD_otc",
-                         direction: str = "call", duration: int = 60) -> None:
-        """Executes a simple buy operation."""
-        logger.info(f"Executing simple buy: {amount} on {asset} in {direction} direction for {duration}s.")
-
-        await self.client.change_account("PRACTICE")
-        asset_name, asset_data = await self.client.get_available_asset(asset, force_open=True)
-
-        if not asset_data or len(asset_data) < 3 or not asset_data[2]:
-            logger.error(f"Asset {asset} is closed or invalid.")
-            print(f"❌ ERROR: Asset {asset} is closed or invalid.")
-            return
-
-        logger.info(f"Asset {asset} is open.")
-        status, buy_info = await self.client.buy(
-            amount, asset_name, direction, duration, time_mode="TIMER"
-        )
-
-        if status:
-            logger.info(f"Buy successful: {buy_info}")
-            print(f"✅ Buy executed successfully!")
-            print(f"Amount: R$ {amount:.2f}")
-            print(f"Asset: {asset}")
-            print(f"Direction: {direction.upper()}")
-            print(f"Duration: {duration}s")
-            print(f"Order ID: {buy_info.get('id', 'N/A')}")
-        else:
-            logger.error(f"Buy failed: {buy_info}")
-            print(f"❌ Buy failed: {buy_info}")
-
-        balance = await self.client.get_balance()
-        logger.info(f"Current balance: {balance}")
-        print(f"💰 Current Balance: R$ {balance:.2f}")
-
-    @ensure_connection()
-    async def buy_and_check_win(self, amount: float = 50, asset: str = "EURUSD_otc",
-                                direction: str = "put", duration: int = 60) -> None:
-        """Executes a buy operation and checks if it was a win or loss."""
-        logger.info(
-            f"Executing buy and checking result: {amount} on {asset} in {direction} direction for {duration}s.")
-
-        await self.client.change_account("PRACTICE")
-        balance_before = await self.client.get_balance()
-        logger.info(f"Balance before trade: {balance_before}")
-        print(f"💰 Balance Before: R$ {balance_before:.2f}")
-
-        asset_name, asset_data = await self.client.get_available_asset(asset, force_open=True)
-
-        if not asset_data or len(asset_data) < 3 or not asset_data[2]:
-            logger.error(f"Asset {asset} is closed or invalid.")
-            print(f"❌ ERROR: Asset {asset} is closed or invalid.")
-            return
-
-        logger.info(f"Asset {asset} is open.")
-        status, buy_info = await self.client.buy(amount, asset_name, direction, duration,
-                                                 time_mode="TIMER")
-
-        if not status:
-            logger.error(f"Buy operation failed: {buy_info}")
-            print(f"❌ Buy operation failed! Details: {buy_info}")
-            return
-
-        print(f"📊 Trade executed (ID: {buy_info.get('id', 'N/A')}), waiting for result...")
-        logger.info(f"Waiting for trade result ID: {buy_info.get('id', 'N/A')}...")
-
-        if await self.client.check_win(buy_info["id"]):
-            profit = self.client.get_profit()
-            logger.info(f"WIN! Profit: {profit}")
-            print(f"🎉 WIN! Profit: R$ {profit:.2f}")
-        else:
-            loss = self.client.get_profit()
-            logger.info(f"LOSS! Loss: {loss}")
-            print(f"💔 LOSS! Loss: R$ {loss:.2f}")
-
-        balance_after = await self.client.get_balance()
-        logger.info(f"Balance after trade: {balance_after}")
-        print(f"💰 Current Balance: R$ {balance_after:.2f}")
-
-    @ensure_connection()
-    async def get_candles(self, asset: str = "CHFJPY_otc", period: int = 60,
-                          offset: int = 3600) -> None:
-        """Gets historical candle data (candlesticks)."""
-        logger.info(f"Getting candles for {asset} with period of {period}s.")
-
-        end_from_time = time.time()
-        candles = await self.client.get_candles(asset, end_from_time, offset, period)
-
-        if not candles:
-            logger.warning("No candles found for the specified asset.")
-            print("⚠️ No candles found for the specified asset.")
-            return
-
-        if not candles[0].get("open"):
-            candles = process_candles(candles, period)
-
-        candles_color = []
-        if len(candles) > 0:
-            candles_color = [get_color(candle) for candle in candles if 'open' in candle and 'close' in candle]
-        else:
-            logger.warning("Not enough candle data to determine colors.")
-
-        logger.info(f"Retrieved {len(candles)} candles.")
-
-        print(f"\n📈 Candles (Candlesticks) for {asset} (Period: {period}s):")
-        print(f"Total candles: {len(candles)}")
-        if candles_color:
-            print(f"Colors of last 10 candles: {' '.join(candles_color[-10:])}")
-        else:
-            print("   Candle colors not available.")
-
-        print("\n   Last 5 candles:")
-        for i, candle in enumerate(candles[-5:]):
-            color = candles_color[-(5 - i)] if candles_color and (5 - i) <= len(candles_color) else "N/A"
-            emoji = "🟢" if color == "green" else ("🔴" if color == "red" else "⚪")
-            print(
-                f"{emoji} Open: {candle.get('open', 'N/A'):.4f} → Close: {candle.get('close', 'N/A'):.4f} (Time: {time.strftime('%H:%M:%S', time.localtime(candle.get('time', 0)))})")
-
-    @ensure_connection()
-    async def get_assets_status(self) -> None:
-        """Gets the status of all available assets (open/closed)."""
-        logger.info("Getting assets status.")
-
-        print("\n📊 Assets Status:")
-        open_count = 0
-        closed_count = 0
-
-        all_assets = self.client.get_all_asset_name()
-        if not all_assets:
-            logger.warning("Could not retrieve assets list.")
-            print("⚠️ Could not retrieve assets list.")
-            return
-
-        for asset_info in all_assets:
-            asset_symbol = asset_info[0]
-            asset_display_name = asset_info[1]
-
-            _, asset_open_data = await self.client.check_asset_open(asset_symbol)
-
-            is_open = False
-            if asset_open_data and len(asset_open_data) > 2:
-                is_open = asset_open_data[2]
-
-            status_text = "OPEN" if is_open else "CLOSED"
-            emoji = "🟢" if is_open else "🔴"
-
-            print(f"{emoji} {asset_display_name} ({asset_symbol}): {status_text}")
-
-            if is_open:
-                open_count += 1
-            else:
-                closed_count += 1
-
-            logger.debug(f"Asset {asset_symbol}: {status_text}")
-
-        print(f"\n📈 Summary: {open_count} open assets, {closed_count} closed assets.")
-
-    @ensure_connection()
-    async def get_payment_info(self) -> None:
-        """Gets payment information (payout) for all assets."""
-        logger.info("Getting payment information.")
-
-        all_data = self.client.get_payment()
-        if not all_data:
-            logger.warning("No payment information found.")
-            print("⚠️ No payment information found.")
-            return
-
-        print("\n💰 Payment Information (Payout):")
-        print("-" * 50)
-
-        for asset_name, asset_data in list(all_data.items())[:10]:
-            profit_1m = asset_data.get("profit", {}).get("1M", "N/A")
-            profit_5m = asset_data.get("profit", {}).get("5M", "N/A")
-            is_open = asset_data.get("open", False)
-
-            status_text = "OPEN" if is_open else "CLOSED"
-            emoji = "🟢" if is_open else "🔴"
-
-            print(f"{emoji} {asset_name} - {status_text}")
-            print(f"1M Profit: {profit_1m}% | 5M Profit: {profit_5m}%")
-            print("-" * 50)
-
-    @ensure_connection()
-    async def balance_refill(self, amount: float = 5000) -> None:
-        """Refills the practice account balance."""
-        logger.info(f"Refilling practice account balance with R$ {amount:.2f}.")
-
-        await self.client.change_account("PRACTICE")
-        result = await self.client.edit_practice_balance(amount)
-
-        if result:
-            logger.info(f"Balance refill successful: {result}")
-            print(f"✅ Practice account balance refilled to R$ {amount:.2f} successfully!")
-        else:
-            logger.error("Balance refill failed.")
-            print("❌ Practice account balance refill failed.")
-
-        new_balance = await self.client.get_balance()
-        print(f"💰 New Balance: R$ {new_balance:.2f}")
-
-    @ensure_connection()
-    async def get_realtime_price(self, asset: str = "EURJPY_otc") -> None:
-        """Monitors the real-time price of an asset."""
-        logger.info(f"Getting real-time price for {asset}.")
-
-        asset_name, asset_data = await self.client.get_available_asset(asset, force_open=True)
-
-        if not asset_data or len(asset_data) < 3 or not asset_data[2]:
-            logger.error(f"Asset {asset} is closed or invalid for real-time monitoring.")
-            print(f"❌ ERROR: Asset {asset} is closed or invalid for monitoring.")
-            return
-
-        logger.info(f"Asset {asset} is open. Starting real-time price monitoring.")
-        await self.client.start_realtime_price(asset, 60)
-
-        print(f"\n📊 Monitoring real-time price for {asset}")
-        print("Press Ctrl+C to stop monitoring...")
-        print("-" * 60)
-
-        try:
-            while True:
-                candle_price_data = await self.client.get_realtime_price(asset_name)
-                if candle_price_data:
-                    latest_data = candle_price_data[-1]
-                    timestamp = latest_data['time']
-                    price = latest_data['price']
-                    formatted_time = time.strftime('%H:%M:%S', time.localtime(timestamp))
-
-                    print(f"📈 {asset} | {formatted_time} | Price: {price:.5f}", end="\r")
-                await asyncio.sleep(0.1)
-        except KeyboardInterrupt:
-            logger.info("Real-time price monitoring interrupted by user.")
-            print("\n✅ Real-time monitoring stopped.")
+            pin = console.input(f"[bold yellow]🔐 {message}[/]")
+            return pin
         finally:
-            await self.client.stop_realtime_price(asset_name)
-            logger.info(f"Real-time price subscription for {asset_name} stopped.")
+            current_progress.start()
+    else:
+        return console.input(f"[bold yellow]🔐 {message}[/]")
 
-    @ensure_connection()
-    async def get_signal_data(self) -> None:
-        """Gets and monitors trading signal data."""
-        logger.info("Getting trading signal data.")
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
 
-        self.client.start_signals_data()
-        print("\n📡 Monitoring trading signals...")
-        print("Press Ctrl+C to stop monitoring...")
-        print("-" * 60)
-
-        try:
-            while True:
-                signals = self.client.get_signal_data()
-                if signals:
-                    print(f"🔔 New Signal Received:")
-                    print(json.dumps(signals, indent=2,
-                                     ensure_ascii=False))
-                    print("-" * 60)
-                await asyncio.sleep(1)
-        except KeyboardInterrupt:
-            logger.info("Signal monitoring interrupted by user.")
-            print("\n✅ Signal monitoring stopped.")
-        finally:
-            pass
-
-
-def create_parser() -> argparse.ArgumentParser:
-    """Creates and configures the command line argument parser."""
+def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="PyQuotex CLI - Trading automation tool.",
+        prog="pyquotex",
+        description="⚡ PyQuotex — Fast Quotex trading API",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Usage examples:
-  python app.py test-connection
-  python app.py get-balance
-  python app.py buy-simple --amount 100 --asset EURUSD_otc --direction call
-  python app.py get-candles --asset GBPUSD --period 300
-  python app.py realtime-price --asset EURJPY_otc
-  python app.py signals
-        """
+        epilog=(
+            "Examples:\n"
+            "  pyquotex login --demo\n"
+            "  pyquotex balance\n"
+            "  pyquotex buy --asset EURUSD --amount 5 "
+            "--direction call --duration 60\n"
+            "  pyquotex candles --asset EURUSD --period 60 --count 10\n"
+            "  pyquotex assets\n"
+            "  pyquotex history --pages 2\n"
+            "  pyquotex monitor --asset EURUSD\n"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    sub.add_parser("test-all", help="Run all tests")
+
+    # login
+    login_p = sub.add_parser("login", help="Test login and show balance")
+    login_p.add_argument(
+        "--demo", action="store_true", default=True,
+        help="Use demo account (default)"
+    )
+    login_p.add_argument(
+        "--live", action="store_true", help="Use live account"
     )
 
-    parser.add_argument(
-        "--version",
-        action="version",
-        version=f"PyQuotex {__version__}"
+    # balance
+    bal_p = sub.add_parser("balance", help="Show account balance")
+    bal_p.add_argument(
+        "--demo", action="store_true", default=True,
+        help="Use demo account (default)"
+    )
+    bal_p.add_argument("--live", action="store_true", help="Use live account")
+
+    # buy
+    buy_p = sub.add_parser("buy", help="Place a trade")
+    buy_p.add_argument(
+        "--asset", default="EURUSD", help="Asset symbol (default: EURUSD)"
+    )
+    buy_p.add_argument(
+        "--amount", type=float, default=1.0, help="Trade amount (default: 1.0)"
+    )
+    buy_p.add_argument("--direction", choices=["call", "put"], default="call",
+                       help="Trade direction: call (up) or put (down)")
+    buy_p.add_argument(
+        "--duration", type=int, default=60,
+        help="Duration in seconds (default: 60)"
+    )
+    buy_p.add_argument(
+        "--demo", action="store_true", default=True,
+        help="Use demo account (default)"
+    )
+    buy_p.add_argument(
+        "--live", action="store_true", help="Use live account"
+    )
+    buy_p.add_argument(
+        "--check-win", action="store_true",
+        help="Wait for the trade to finish and show the result"
     )
 
-    parser.add_argument(
-        "--verbose", "-v",
-        action="store_true",
-        help="Enable detailed logging mode (DEBUG)."
+    # sell
+    sell_p = sub.add_parser("sell", help="Sell/close an open position")
+    sell_p.add_argument(
+        "--id", dest="trade_id", required=True, help="Trade ID to sell"
+    )
+    sell_p.add_argument("--demo", action="store_true", default=True)
+    sell_p.add_argument("--live", action="store_true")
+
+    # candles
+    candles_p = sub.add_parser("candles", help="Fetch candle data")
+    candles_p.add_argument(
+        "--asset", default="EURUSD", help="Asset symbol (default: EURUSD)"
+    )
+    candles_p.add_argument(
+        "--period", type=int, default=60,
+        help="Candle period in seconds (default: 60)"
+    )
+    candles_p.add_argument(
+        "--count", type=int, default=10,
+        help="Number of candles (default: 10)"
     )
 
-    parser.add_argument(
-        "--quiet", "-q",
-        action="store_true",
-        help="Suppress most output except errors."
+    # candles-deep
+    cd_p = sub.add_parser(
+        "candles-deep", help="Fetch deep historical candle data"
+    )
+    cd_p.add_argument(
+        "--asset", default="EURUSD", help="Asset symbol (default: EURUSD)"
+    )
+    cd_p.add_argument(
+        "--seconds", type=int, default=3600,
+        help="Amount of history in seconds (default: 3600)"
+    )
+    cd_p.add_argument(
+        "--period", type=int, default=60,
+        help="Candle period in seconds (default: 60)"
+    )
+    cd_p.add_argument(
+        "--workers", type=int, default=5,
+        help="Number of parallel workers (default: 5)"
+    )
+    cd_p.add_argument("--output", help="Save results to a CSV file")
+    cd_p.add_argument(
+        "--demo", action="store_true", default=True, help="Use demo account"
+    )
+    cd_p.add_argument("--live", action="store_true", help="Use live account")
+
+    # assets
+    sub.add_parser("assets", help="List available assets")
+
+    # history
+    hist_p = sub.add_parser("history", help="Show trade history")
+    hist_p.add_argument(
+        "--demo", action="store_true", default=True,
+        help="Use demo account (default)"
+    )
+    hist_p.add_argument(
+        "--live", action="store_true", help="Use live account"
+    )
+    hist_p.add_argument(
+        "--pages", type=int, default=1,
+        help="Number of history pages (default: 1)"
     )
 
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    # check
+    chk_p = sub.add_parser(
+        "check", help="Check the result of a specific trade by ID"
+    )
+    chk_p.add_argument(
+        "--id", dest="trade_id", type=str, required=True,
+        help="Trade ID to check"
+    )
+    chk_p.add_argument(
+        "--demo", action="store_true", default=True,
+        help="Use demo account"
+    )
+    chk_p.add_argument("--live", action="store_true", help="Use live account")
 
-    subparsers.add_parser("test-connection", help="Test connection to Quotex API.")
+    # monitor
+    mon_p = sub.add_parser("monitor", help="Monitor asset price in real-time")
+    mon_p.add_argument(
+        "--asset", default="EURUSD", help="Asset symbol (default: EURUSD)"
+    )
+    mon_p.add_argument(
+        "--period", type=int, default=60,
+        help="Candle period in seconds (default: 60)"
+    )
 
-    subparsers.add_parser("get-balance", help="Get current account balance (practice by default).")
-
-    subparsers.add_parser("get-profile", help="Get user profile information.")
-
-    buy_parser = subparsers.add_parser("buy-simple", help="Execute a simple buy operation.")
-    buy_parser.add_argument("--amount", type=float, default=50, help="Amount to invest.")
-    buy_parser.add_argument("--asset", default="EURUSD_otc", help="Asset to trade.")
-    buy_parser.add_argument("--direction", choices=["call", "put"], default="call",
-                            help="Trade direction (call for up, put for down).")
-    buy_parser.add_argument("--duration", type=int, default=60, help="Duration in seconds.")
-
-    buy_check_parser = subparsers.add_parser("buy-and-check", help="Execute a buy and check win/loss.")
-    buy_check_parser.add_argument("--amount", type=float, default=50, help="Amount to invest.")
-    buy_check_parser.add_argument("--asset", default="EURUSD_otc", help="Asset to trade.")
-    buy_check_parser.add_argument("--direction", choices=["call", "put"], default="put",
-                                  help="Trade direction.")
-    buy_check_parser.add_argument("--duration", type=int, default=60, help="Duration in seconds.")
-
-    candles_parser = subparsers.add_parser("get-candles", help="Get historical candle data (candlesticks).")
-    candles_parser.add_argument("--asset", default="CHFJPY_otc", help="Asset to get candles for.")
-    candles_parser.add_argument("--period", type=int, default=60,
-                                help="Candle period in seconds (e.g., 60 for 1 minute).")
-    candles_parser.add_argument("--offset", type=int, default=3600, help="Offset in seconds to fetch candles.")
-
-    subparsers.add_parser("assets-status", help="Get status (open/closed) of all available assets.")
-
-    subparsers.add_parser("payment-info", help="Get payment information (payout) for all assets.")
-
-    refill_parser = subparsers.add_parser("balance-refill", help="Refill practice account balance.")
-    refill_parser.add_argument("--amount", type=float, default=5000, help="Amount to refill practice account.")
-
-    price_parser = subparsers.add_parser("realtime-price", help="Monitor real-time price of an asset.")
-    price_parser.add_argument("--asset", default="EURJPY_otc", help="Asset to monitor.")
-
-    subparsers.add_parser("signals", help="Monitor trading signal data.")
+    # strategy
+    strat_p = sub.add_parser(
+        "strategy",
+        help="Run professional trading strategy (Triple Confirmation)"
+    )
+    strat_p.add_argument(
+        "--asset", default="EURUSD", help="Asset to monitor (default: EURUSD)"
+    )
+    strat_p.add_argument(
+        "--period", type=int, default=60,
+        help="Candle period in seconds (default: 60)"
+    )
+    strat_p.add_argument(
+        "--auto-trade", action="store_true",
+        help="Automatically place trades on signals (DEMO only)"
+    )
 
     return parser
 
 
-async def main():
-    """Main entry point of the CLI application."""
-    parser = create_parser()
-    args = parser.parse_args()
+# ---------------------------------------------------------------------------
+# Connection helper with exponential backoff
+# ---------------------------------------------------------------------------
 
-    if args.verbose:
-        logging.getLogger().setLevel(logging.DEBUG)
-    elif args.quiet:
-        logging.getLogger().setLevel(logging.ERROR)
+async def connect_with_retry(
+    client: Quotex,
+    is_demo: bool,
+    max_attempts: int = 5,
+) -> bool:
+    """Connect to Quotex with exponential backoff on failure."""
+    if await client.check_connect():
+        return True
+
+    delay = 1.0
+    for attempt in range(1, max_attempts + 1):
+        with Progress(
+            SpinnerColumn(),
+                TextColumn(
+                    f"[cyan]Connecting (attempt {attempt}/{max_attempts})…"
+                ),
+            transient=True,
+            console=console,
+        ) as prog:
+            global current_progress
+            current_progress = prog
+            prog.add_task("connect")
+            client.account_is_demo = 1 if is_demo else 0
+            try:
+                check, reason = await client.connect()
+            finally:
+                current_progress = None
+
+        if check:
+            console.print(f"[bold green]✓[/] Connected — {reason}")
+            return True
+
+        console.print(
+            f"[yellow]⚠ Connection failed:[/] {reason}. "
+            f"Retrying in {delay:.0f}s…"
+        )
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30)
+
+    console.print("[bold red]✗ Could not connect after maximum attempts.[/]")
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Command implementations
+# ---------------------------------------------------------------------------
+
+def _is_demo(args: argparse.Namespace) -> bool:
+    """Resolve --demo / --live flags to is_demo bool."""
+    if hasattr(args, "live") and args.live:
+        return False
+    return True
+
+
+def _balance_table(profile: Any) -> Table:
+    table = Table(
+        title="💰 [bold]Account Balance[/]",
+        show_header=True,
+        header_style="bold bright_white on magenta",
+        box=box.ROUNDED,
+        border_style="magenta",
+        row_styles=["none", "dim"],
+        padding=(0, 1)
+    )
+    table.add_column("Account", style="cyan", no_wrap=True)
+    table.add_column("Balance", justify="right", style="bold green")
+    table.add_column("Currency", style="bright_white")
+    table.add_row(
+        "Demo", f"{profile.demo_balance:,.2f}", profile.currency_symbol or ""
+    )
+    table.add_row(
+        "Live", f"{profile.live_balance:,.2f}", profile.currency_symbol or ""
+    )
+    return table
+
+
+async def cmd_login(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = _is_demo(args)
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+    profile = await client.get_profile()
+    console.print(_balance_table(profile))
+    console.print(Panel(
+        f"[bold blue]Nickname:[/] {profile.nick_name}\n"
+        f"[bold blue]Country:[/]  {profile.country_name}\n"
+        f"[bold blue]Offset:[/]   {profile.offset}",
+        title="👤 [bold]User Profile[/]",
+        border_style="bright_blue",
+        box=box.ROUNDED,
+        padding=(1, 2),
+        expand=False
+    ))
+
+
+async def cmd_balance(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = _is_demo(args)
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+    profile = await client.get_profile()
+    console.print(_balance_table(profile))
+
+
+async def cmd_buy(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = _is_demo(args)
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    # Automatically resolve asset name (handles OTC switching and casing)
+    asset, asset_info = await client.get_available_asset(
+        args.asset, force_open=True
+    )
+    if not asset_info or not asset_info[0]:
+        console.print(
+            f"[bold red]✗ Asset {args.asset} not found or closed.[/]"
+        )
+        return
+    amount = args.amount
+    direction = args.direction
+    duration = args.duration
+
+    console.print(
+        f"[cyan]Placing trade:[/] [bold]{direction.upper()}[/] "
+        f"[yellow]{asset}[/] | amount=[bold]{amount}[/] | "
+        f"duration=[bold]{duration}s[/]"
+    )
+
+    with Progress(
+            SpinnerColumn(), TextColumn("[cyan]Sending order…"),
+            transient=True, console=console
+    ) as prog:
+        prog.add_task("buy")
+        status, trade_data = await client.buy(
+            amount, asset, direction, duration
+        )
+
+    if status:
+        order_data = trade_data if isinstance(trade_data, dict) else {}
+        trade_id = order_data.get("id")
+        close_timestamp = order_data.get("closeTimestamp")
+
+        console.print(
+            f"[bold green]✓ Order placed![/] Trade ID: [bold]{trade_id}[/]"
+        )
+
+        if getattr(args, "check_win", False):
+            with Progress(
+                    SpinnerColumn(), TextColumn("[cyan]{task.description}"),
+                    transient=True, console=console
+            ) as prog:
+                task_id = prog.add_task("Waiting for trade closure...")
+
+                # Add a small buffer to time out to account for network latency
+                check_task = asyncio.create_task(
+                    client.check_win(trade_id, duration)
+                )
+
+                while not check_task.done():
+                    # Calculate real remaining time using server clock
+                    server_now = (
+                        client.api.timesync.server_timestamp
+                        if client.api else None
+                    )
+                    if close_timestamp and server_now:
+                        remaining = int(close_timestamp - server_now)
+                    else:
+                        remaining = 0  # If no server time, just show finishing
+
+                    if remaining > 0:
+                        prog.update(
+                            task_id,
+                            description=(
+                                f"Waiting for trade closure... "
+                                f"[bold yellow]{remaining}s[/] remaining"
+                            )
+                        )
+                    else:
+                        prog.update(
+                            task_id,
+                            description=(
+                                "Waiting for trade closure... "
+                                "[bold yellow]finishing up[/]"
+                            )
+                        )
+
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(check_task), timeout=1.0
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+
+                win, profit = await check_task
+
+            win_bool = win == "win"
+            result_color = "green" if win_bool else "red"
+            result_label = "WIN 🎉" if win_bool else "LOSS 💸"
+            console.print(
+                f"[bold {result_color}]{result_label}[/] — "
+                f"Profit: [bold]{profit:+.2f}[/]"
+            )
+        else:
+            console.print(
+                "[dim]Order successfully dispatched. "
+                "Exiting immediately as --check-win was not passed.[/]"
+            )
     else:
-        logging.getLogger().setLevel(logging.INFO)
+        # Fixed UnboundLocalError by using trade_data
+        console.print(f"[bold red]✗ Order failed.[/] Response: {trade_data}")
+        if not getattr(args, "check_win", False):
+            sys.exit(1)
 
-    cli = PyQuotexCLI()
 
-    if not args.quiet:
-        cli.display_banner()
-        await asyncio.sleep(1)
+async def cmd_check(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = _is_demo(args)
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    trade_id = args.trade_id
+    console.print(
+        f"[cyan]Checking result for Trade ID:[/] [bold]{trade_id}[/]"
+    )
+
+    with Progress(
+            SpinnerColumn(), TextColumn("[cyan]{task.description}"),
+            transient=True, console=console
+    ) as prog:
+        task_id = prog.add_task("Waiting for trade closure...")
+        try:
+            # Increase default timeout for manual check
+            check_task = asyncio.create_task(
+                client.check_win(trade_id, timeout=300)
+            )
+            elapsed = 0
+
+            while not check_task.done():
+                prog.update(
+                    task_id,
+                    description=(
+                        f"Waiting for trade closure... "
+                        f"[bold yellow]{elapsed}s[/] elapsed"
+                    )
+                )
+
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(check_task), timeout=1.0
+                    )
+                except asyncio.TimeoutError:
+                    elapsed += 1
+
+            win, profit = await check_task
+            win_bool = win == "win"
+            result_color = "green" if win_bool else "red"
+            result_label = "WIN 🎉" if win_bool else "LOSS 💸"
+            console.print(
+                f"[bold {result_color}]{result_label}[/] — "
+                f"Profit/Loss: [bold]{profit:+.2f}[/]"
+            )
+        except Exception as e:
+            console.print(
+                f"[bold red]✗ Could not check trade result.[/] Error: {e}"
+            )
+
+
+async def cmd_sell(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = _is_demo(args)
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    trade_id = args.trade_id
+    console.print(f"[cyan]Selling trade ID:[/] {trade_id}")
+    with Progress(
+            SpinnerColumn(), TextColumn("[cyan]Sending sell order…"),
+            transient=True, console=console
+    ) as prog:
+        prog.add_task("sell")
+        result = await client.sell_option(trade_id)
+    console.print(f"[bold green]Sell result:[/] {result}")
+
+
+def _ascii_sparkline(values: list[float]) -> str:
+    """Render a compact ASCII sparkline for a list of floats."""
+    if not values:
+        return ""
+    bars = "▁▂▃▄▅▆▇█"
+    mn, mx = min(values), max(values)
+    span = mx - mn or 1
+    return "".join(
+        bars[int((v - mn) / span * (len(bars) - 1))] for v in values
+    )
+
+
+async def cmd_candles(client: Quotex, args: argparse.Namespace) -> None:
+    ok = await connect_with_retry(client, is_demo=True)
+    if not ok:
+        return
+
+    # Automatically resolve asset name (handles OTC switching and casing)
+    asset, asset_info = await client.get_available_asset(
+        args.asset, force_open=True
+    )
+    if not asset_info or not asset_info[0]:
+        console.print(
+            f"[bold red]✗ Asset {args.asset} not found or closed.[/]"
+        )
+        return
+    period = args.period
+    count = args.count
+    end_time = time.time()
+
+    with Progress(
+            SpinnerColumn(),
+            TextColumn(f"[cyan]Fetching {count} candles for {asset}…"),
+            transient=True, console=console
+    ) as prog:
+        prog.add_task("candles")
+        candles = await client.get_candles(asset, end_time, count, period)
+
+    if not candles:
+        console.print("[yellow]No candle data returned.[/]")
+        return
+
+    table = Table(
+        title=f"🕯 [bold]Candles — {asset}[/] (period={period}s)",
+        header_style="bold bright_white on cyan",
+        box=box.MINIMAL_DOUBLE_HEAD,
+        border_style="cyan",
+        row_styles=["none", "dim"]
+    )
+    table.add_column("Time", style="dim")
+    table.add_column("Open", justify="right", style="bright_white")
+    table.add_column("High", justify="right", style="green")
+    table.add_column("Low", justify="right", style="red")
+    table.add_column("Close", justify="right", style="bright_white")
+    table.add_column("Trend", justify="center")
+
+    closes = []
+    for c in candles[-count:]:
+        ts = time.strftime("%H:%M:%S", time.localtime(c.get("time", 0)))
+        o, h, l, cl = (
+            c.get("open", 0), c.get("high", 0),
+            c.get("low", 0), c.get("close", 0)
+        )
+        direction = "[green]▲[/]" if cl >= o else "[red]▼[/]"
+        table.add_row(
+            ts, f"{o:.5f}", f"{h:.5f}", f"{l:.5f}", f"{cl:.5f}", direction
+        )
+        closes.append(cl)
+
+    console.print(table)
+    if closes:
+        console.print(f"  Trend: [bold]{_ascii_sparkline(closes)}[/]")
+
+
+async def cmd_assets(client: Quotex, args: argparse.Namespace) -> None:
+    ok = await connect_with_retry(client, is_demo=True)
+    if not ok:
+        return
+
+    with Progress(
+            SpinnerColumn(), TextColumn("[cyan]Fetching asset list…"),
+            transient=True, console=console
+    ) as prog:
+        prog.add_task("assets")
+        raw_data = await client.get_instruments(timeout=60)
+
+    if not raw_data:
+        console.print("[yellow]No instruments data available.[/]")
+        return
+
+    # Standardize data format: Quotex may return a dict with "list",
+    # "instruments", or just the list
+    if isinstance(raw_data, dict):
+        items = raw_data.get("list", raw_data.get("instruments", []))
+    elif isinstance(raw_data, list):
+        items = raw_data
+    else:
+        items = []
+
+    if not items and isinstance(raw_data, dict):
+        # Fallback: if it's a dict and we didn't find 'list', maybe it
+        # IS the list of assets?
+        # Check if keys look like symbols
+        items = list(raw_data.values()) if any(
+            isinstance(v, (dict, list)) for v in raw_data.values()
+        ) else []
+
+    table = Table(
+        title="📊 [bold]Available Assets[/]",
+        header_style="bold bright_white on magenta",
+        box=box.ROUNDED,
+        border_style="magenta",
+        row_styles=["none", "dim"]
+    )
+    table.add_column("Symbol", style="bold cyan")
+    table.add_column("Name", style="bright_white")
+    table.add_column("Payout", justify="right", style="bold green")
+    table.add_column("Status", justify="center")
+
+    for item in items[:50]:
+        try:
+            if isinstance(item, dict):
+                symbol = item.get("symbol", item.get("asset", ""))
+                name = item.get("name", "")
+                payout = f"{item.get('payout', item.get('profit', 0))}%"
+                status = (
+                    "[green]●[/]" if item.get("enabled", True) else "[red]○[/]"
+                )
+            elif isinstance(item, list) and len(item) >= 6:
+                symbol = item[1]
+                name = item[2]
+                payout = f"{item[5]}%"
+                status = "[green]●[/]"
+            else:
+                continue
+            table.add_row(str(symbol), str(name), str(payout), status)
+        except Exception:
+            continue
+
+    console.print(table)
+    if len(items) > 50:
+        console.print(f"[dim]… and {len(items) - 50} more assets[/]")
+
+
+async def cmd_history(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = _is_demo(args)
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    account_type = 1 if is_demo else 0
+    all_deals = []
+
+    with Progress(
+            SpinnerColumn(), TextColumn("[cyan]Fetching history…"),
+            transient=True, console=console
+    ) as prog:
+        prog.add_task("history")
+        for page in range(1, args.pages + 1):
+            data = await client.get_trader_history(account_type, page)
+            deals = data.get("deals", []) if isinstance(data, dict) else []
+            all_deals.extend(deals)
+
+    if not all_deals:
+        console.print("[yellow]No trade history found.[/]")
+        return
+
+    table = Table(
+        title="📜 [bold]Trade History[/]",
+        header_style="bold bright_white on blue",
+        box=box.ROUNDED,
+        border_style="blue",
+        row_styles=["none", "dim"]
+    )
+    table.add_column("ID", style="dim", no_wrap=True)
+    table.add_column("Asset", style="bold cyan")
+    table.add_column("Dir", justify="center")
+    table.add_column("Amount", justify="right", style="bright_white")
+    table.add_column("Profit", justify="right")
+    table.add_column("Result", justify="center")
+    table.add_column("Time", style="dim")
+
+    for deal in all_deals[:100]:
+        d_id = str(deal.get("id", ""))[:8]
+        asset = deal.get("asset", "")
+        direction = deal.get("command", "")
+        amount = f"{deal.get('amount', 0):.2f}"
+        profit = deal.get("profit", 0)
+        profit_str = (
+            f"[green]+{profit:.2f}[/]" if profit > 0
+            else f"[red]{profit:.2f}[/]"
+        )
+        result = "[green]WIN[/]" if profit > 0 else "[red]LOSS[/]"
+        ts = time.strftime(
+            "%m-%d %H:%M", time.localtime(deal.get("openTimestamp", 0))
+        )
+        table.add_row(d_id, asset, direction, amount, profit_str, result, ts)
+
+    console.print(table)
+    wins = sum(1 for d in all_deals if d.get("profit", 0) > 0)
+    losses = len(all_deals) - wins
+    total_profit = sum(d.get("profit", 0) for d in all_deals)
+    pct = wins / len(all_deals) * 100 if all_deals else 0
+    console.print(
+        f"\n[bold]Total:[/] {len(all_deals)} trades | "
+        f"[green]Wins: {wins}[/] | [red]Losses: {losses}[/] | "
+        f"Win rate: [bold]{pct:.1f}%[/] | "
+        f"Net P&L: [bold]{'[green]' if total_profit >= 0 else '[red]'}"
+        f"{total_profit:+.2f}[/]"
+    )
+
+
+async def cmd_monitor(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = True
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    # Automatically resolve asset name (handles OTC switching and casing)
+    asset, asset_info = await client.get_available_asset(
+        args.asset, force_open=True
+    )
+    if not asset_info or not asset_info[0]:
+        console.print(
+            f"[bold red]✗ Asset {args.asset} not found or closed.[/]"
+        )
+        return
+    period = args.period
+    console.print(Panel(
+        f"Monitoring [bold cyan]{asset}[/] | period=[bold]{period}s[/]\n"
+        "Press Ctrl+C to stop.",
+        title="📡 Live Monitor",
+        border_style="cyan",
+    ))
+
+    await client.start_realtime_candle(asset, period)
+    prices: list[float] = []
+    try:
+        while True:
+            candle = await client.get_realtime_candles(asset)
+            if candle:
+                price = (
+                    candle[2]
+                    if isinstance(candle, list) and len(candle) >= 3
+                    else None
+                )
+                if price:
+                    prices.append(float(price))
+                    trend = _ascii_sparkline(prices[-20:])
+                    direction = (
+                        "▲" if len(prices) < 2 or prices[-1] >= prices[-2]
+                        else "▼"
+                    )
+                    color = "green" if direction == "▲" else "red"
+                    console.print(
+                        f"\r[{color}]{direction}[/{color}] [bold]{asset}[/] "
+                        f"Price: [bold cyan]{price:.5f}[/]  "
+                        f"[{color}]{trend}[/{color}]",
+                        end="",
+                    )
+            await asyncio.sleep(1)
+    except KeyboardInterrupt:
+        console.print("\n[dim]Monitoring stopped.[/]")
+
+
+async def cmd_candles_deep(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = not args.live
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    asset, asset_info = await client.get_available_asset(
+        args.asset, force_open=True
+    )
+    if not asset_info or not asset_info[0]:
+        console.print(
+            f"[bold red]✗ Asset {args.asset} not found or closed.[/]"
+        )
+        return
+
+    console.print(
+        f"[bold blue]📊 Fetching deep history for {asset}...[/bold blue]"
+    )
+
+    with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TaskProgressColumn(),
+            console=console
+    ) as progress:
+        # Map worker names to Rich task IDs
+        worker_tasks = {}
+        total_candles = 0
+
+        def update_progress(completed: int, total: int, count: int, worker: str) -> None:
+            nonlocal total_candles
+            if worker not in worker_tasks:
+                worker_tasks[worker] = progress.add_task(
+                    f"[cyan]{worker}",
+                    total=100
+                )
+
+            pct = (completed / total) * 100 if total > 0 else 100
+            progress.update(
+                worker_tasks[worker],
+                completed=pct,
+                description=f"[cyan]{worker}[/] | Candles: [bold green]{count}[/] | {pct:.1f}%"
+            )
+
+        candles = await client.get_historical_candles(
+            asset,
+            args.seconds,
+            args.period,
+            max_workers=getattr(args, 'workers', 5),
+            progress_callback=update_progress
+        )
+
+    if candles:
+        console.print(
+            f"[bold green]✅ Successfully fetched {len(candles)} "
+            "candles![/bold green]"
+        )
+        console.print(
+            f"📅 From: [yellow]"
+            f"{datetime.fromtimestamp(candles[0]['time'])}[/yellow]"
+        )
+        console.print(
+            f"📅 To:   [yellow]"
+            f"{datetime.fromtimestamp(candles[-1]['time'])}[/yellow]"
+        )
+
+        if args.output:
+            import csv
+            with open(args.output, 'w', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=candles[0].keys())
+                writer.writeheader()
+                writer.writerows(candles)
+            console.print(f"[bold cyan]📁 Saved to {args.output}[/bold cyan]")
+    else:
+        console.print(
+            "[bold red]❌ No history found or fetch failed.[/bold red]"
+        )
+
+
+async def cmd_strategy(client: Quotex, args: argparse.Namespace) -> None:
+    is_demo = True
+    ok = await connect_with_retry(client, is_demo)
+    if not ok:
+        return
+
+    # Automatically resolve asset name (handles OTC switching and casing)
+    asset, asset_info = await client.get_available_asset(
+        args.asset, force_open=True
+    )
+    if not asset_info or not asset_info[0]:
+        console.print(
+            f"[bold red]✗ Asset {args.asset} not found or closed.[/]"
+        )
+        return
+    period = args.period
+    strategy = TripleConfirmationStrategy()
+
+    mode_text = (
+        '[bold green]AUTO-TRADE (DEMO)[/]' if args.auto_trade
+        else '[bold yellow]MONITOR ONLY[/]'
+    )
+    console.print(Panel(
+        f"Strategy: [bold magenta]Triple Confirmation[/] | "
+        f"Asset: [bold cyan]{asset}[/] | Period: [bold]{period}s[/]\n"
+        f"Mode: {mode_text}\n"
+        "Searching for high-probability entries...",
+        title="🤖 Trading Bot",
+        border_style="magenta",
+    ))
 
     try:
-        if args.command == "test-connection":
-            await cli.test_connection()
-        elif args.command == "get-balance":
-            await cli.get_balance()
-        elif args.command == "get-profile":
-            await cli.get_profile()
-        elif args.command == "buy-simple":
-            await cli.buy_simple(args.amount, args.asset, args.direction, args.duration)
-        elif args.command == "buy-and-check":
-            await cli.buy_and_check_win(args.amount, args.asset, args.direction, args.duration)
-        elif args.command == "get-candles":
-            await cli.get_candles(args.asset, args.period, args.offset)
-        elif args.command == "assets-status":
-            await cli.get_assets_status()
-        elif args.command == "payment-info":
-            await cli.get_payment_info()
-        elif args.command == "balance-refill":
-            await cli.balance_refill(args.amount)
-        elif args.command == "realtime-price":
-            await cli.get_realtime_price(args.asset)
-        elif args.command == "signals":
-            await cli.get_signal_data()
-        else:
-            parser.print_help()
+        while True:
+            # Fetch last candles
+            candles = await client.get_candles(asset, time.time(), 60, period)
+            if candles:
+                signal = strategy.analyze(candles)
 
+                # Render status line
+                ts = time.strftime("%H:%M:%S")
+                last_price = candles[-1]['close']
+                status_color = (
+                    "green" if signal == "call" else "red"
+                    if signal == "put" else "dim"
+                )
+                signal_text = (
+                    f"[{status_color}]SIGNAL: {str(signal).upper()}[/]"
+                    if signal else "[dim]SIGNAL: NONE[/]"
+                )
+
+                console.print(
+                    f"\r[dim]{ts}[/] | Price: [bold]{last_price:.5f}[/] | "
+                    f"{signal_text}",
+                    end="",
+                )
+
+                if signal:
+                    console.print(
+                        f"\n[bold {status_color}]🎯 ENTRY DETECTED:[/] "
+                        f"[white]{signal.upper()}[/] on {asset}"
+                    )
+                    if args.auto_trade:
+                        console.print(
+                            f"[yellow]⚡ Placing {signal.upper()} trade...[/]"
+                        )
+                        status, trade_data = await client.buy(
+                            10, asset, signal, period
+                        )
+                        if status:
+                            # Extract ID correctly from dictionary response
+                            trade_id = (
+                                trade_data.get("id")
+                                if isinstance(trade_data, dict) else trade_data
+                            )
+                            console.print(
+                                f"[bold green]✓ Trade Placed![/] "
+                                f"ID: {trade_id}"
+                            )
+                        else:
+                            console.print(
+                                f"[bold red]✗ Trade Failed:[/] {trade_data}"
+                            )
+
+            await asyncio.sleep(2)
     except KeyboardInterrupt:
-        logger.info("CLI operation interrupted by user.")
-        print("\n✅ Operation interrupted by user.")
-    except ConnectionError as e:
-        logger.error(f"Connection error during command execution: {e}")
-        print(f"❌ Connection error: {e}")
-    except RuntimeError as e:
-        logger.error(f"Runtime error: {e}")
-        print(f"❌ Error: {e}")
-    except Exception as e:
-        logger.critical(f"Unexpected error occurred during command execution: {e}", exc_info=True)
-        print(f"❌ Unexpected error: {e}")
+        console.print("\n[dim]Strategy stopped.[/]")
+
+
+async def cmd_test_all(client: Quotex, args: argparse.Namespace) -> None:
+    """Run a suite of tests to verify all functionality."""
+    console.print(Panel(
+        "[bold yellow]🚀 Starting Full Test Suite[/]",
+        border_style="yellow", expand=False
+    ))
+
+    # 1. Login & Balance
+    console.print("\n[bold cyan]1. Testing Login & Balance...[/]")
+    await cmd_login(client, args)
+
+    # 2. Assets
+    console.print("\n[bold cyan]2. Testing Assets List...[/]")
+    await cmd_assets(client, args)
+
+    # 3. Candles
+    console.print("\n[bold cyan]3. Testing Candles Fetching...[/]")
+    args.asset = "EURUSD"
+    args.period = 60
+    args.count = 5
+    await cmd_candles(client, args)
+
+    # 4. History
+    console.print("\n[bold cyan]4. Testing Trade History...[/]")
+    args.pages = 1
+    await cmd_history(client, args)
+
+    console.print(Panel(
+        "\n[bold green]✅ Test Suite Completed![/]",
+        border_style="green", expand=False
+    ))
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+async def main() -> None:
+    parser = make_parser()
+    args = parser.parse_args()
+
+    if not args.command:
+        console.print(Panel(
+            "[bold cyan]⚡ PyQuotex[/] — Fast Quotex trading API\n\n"
+            "Run [bold]pyquotex --help[/] for available commands.",
+            border_style="cyan",
+        ))
+        parser.print_help()
+        return
+
+    email, password = credentials()
+    if not email or not password:
+        console.print(
+            "[bold red]✗ No credentials found.[/] "
+            "Please configure pyquotex/config.py"
+        )
+        sys.exit(1)
+
+    client = Quotex(
+        email=email,
+        password=password,
+        on_otp_callback=on_otp,
+    )
+
+    try:
+        command_map: dict[str, Callable[[Quotex, argparse.Namespace], Any]] = {
+            "login": cmd_login,
+            "balance": cmd_balance,
+            "buy": cmd_buy,
+            "check": cmd_check,
+            "sell": cmd_sell,
+            "candles": cmd_candles,
+            "assets": cmd_assets,
+            "history": cmd_history,
+            "monitor": cmd_monitor,
+            "strategy": cmd_strategy,
+            "candles-deep": cmd_candles_deep,
+            "test-all": cmd_test_all,
+        }
+        handler = command_map.get(args.command)
+        if handler:
+            await handler(client, args)
+        else:
+            console.print(f"[red]Unknown command: {args.command}[/]")
+    finally:
+        await client.close()
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n✅ Program terminated by user.")
-        sys.exit(0)
-    except Exception as e:
-        logger.critical(f"Fatal error in main execution: {e}", exc_info=True)
-        print(f"❌ FATAL ERROR: {e}")
-        sys.exit(1)
+    asyncio.run(main())

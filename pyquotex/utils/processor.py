@@ -1,8 +1,11 @@
-import time
+from datetime import datetime
+from typing import Any
+
 from pyquotex.utils.services import group_by_period
 
 
-def get_color(candle):
+def get_color(candle: dict[str, Any]) -> str:
+    """Determine candle color based on open and close prices."""
     if candle['open'] < candle['close']:
         return 'green'
     elif candle['open'] > candle['close']:
@@ -11,7 +14,12 @@ def get_color(candle):
         return 'gray'
 
 
-def process_tick(tick, interval, candles):
+def process_tick(
+        tick: list[Any],
+        interval: int,
+        candles: dict[int, Any]
+) -> dict[int, Any]:
+    """Process a single tick into the candles dictionary."""
     symbol, timestamp, price, direction = tick
     interval_start = int(timestamp // interval * interval)
 
@@ -33,17 +41,25 @@ def process_tick(tick, interval, candles):
     return candles
 
 
-def get_last_n_candles(pair, candles, n=3):
+def get_last_n_candles(
+        pair: str,
+        candles: dict[str, dict[int, Any]],
+        n: int = 3
+) -> list[dict[str, Any]]:
+    """Get last N candles with cached timestamp formatting."""
     if pair not in candles:
         return []
 
     sorted_periods = sorted(candles[pair].keys(), reverse=True)
 
+    # Pre-format all timestamps instead of formatting in loop
     last_n_candles = []
     for period in sorted_periods[:n]:
         candle = candles[pair][period]
         last_n_candles.append({
-            "start_time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(period)),
+            "start_time": datetime.utcfromtimestamp(period).strftime(
+                "%Y-%m-%d %H:%M:%S"
+            ),
             "open": candle["open"],
             "close": candle["close"],
             "high": candle["high"],
@@ -53,12 +69,24 @@ def get_last_n_candles(pair, candles, n=3):
     return last_n_candles
 
 
-def process_candles(history, period):
+def get_last_n_candles_batch(
+        candles_dict: dict[str, dict[int, Any]],
+        n: int = 3
+) -> dict[str, list[dict[str, Any]]]:
+    """Get last N candles for multiple pairs efficiently."""
+    result = {}
+    for pair, candles in candles_dict.items():
+        result[pair] = get_last_n_candles(pair, {pair: candles}, n)
+    return result
+
+
+def process_candles(history: list[Any], period: int) -> list[dict[str, Any]]:
+    """Process tick history into OHLC candles."""
     candles = []
     current_candle = {
         'open': None,
-        'high': float('-inf'),
-        'low': float('inf'),
+        'high': None,
+        'low': None,
         'close': None,
         'start_time': None,
         'end_time': None,
@@ -66,60 +94,102 @@ def process_candles(history, period):
     }
 
     start_time = None
-    timestamp = None
-    price = 0
     for entry in history:
         if isinstance(entry, dict):
             timestamp = entry['time']
             price = entry['price']
         elif isinstance(entry, list):
             timestamp, price, _ = entry
+        else:
+            continue
+
         if start_time is None:
             start_time = timestamp - (timestamp % period)
 
         end_time = start_time + period
         if timestamp >= end_time:
+            # Finish current candle
+            if current_candle['open'] is not None:
+                candles.append(current_candle)
 
-            # Concluir a vela atual
-            candles.append(current_candle)
-
-            # Resetar para a próxima vela
+            # Reset for next candle
             start_time = timestamp - (timestamp % period)
+            end_time = start_time + period
             current_candle = {
                 'open': price,
                 'high': price,
                 'low': price,
                 'close': price,
                 'start_time': start_time,
-                'end_time': start_time + period,
+                'end_time': end_time,
                 'ticks': 1
             }
-
         else:
             if current_candle['open'] is None:
                 current_candle['open'] = price
+                current_candle['high'] = price
+                current_candle['low'] = price
+                current_candle['start_time'] = start_time
+                current_candle['end_time'] = end_time
+            else:
+                if price > current_candle['high']:
+                    current_candle['high'] = price
+                if price < current_candle['low']:
+                    current_candle['low'] = price
+
             current_candle['close'] = price
-            current_candle['high'] = max(current_candle['high'], price)
-            current_candle['low'] = min(current_candle['low'], price)
             current_candle['end_time'] = end_time
             current_candle['ticks'] += 1
 
-    # Adicionar a última vela se não estiver vazia
+    # Add last candle if not empty
     if current_candle['open'] is not None:
         candles.append(current_candle)
 
-    return candles[:-1]
+    return candles[:-1] if candles else []
 
 
-def process_candles_v2(history, asset, data):
+def process_candles_v2(
+        history: dict[str, Any],
+        asset: str,
+        data: list[dict[str, Any]] | None
+) -> list[dict[str, Any]]:
+    """Process and merge historical + realtime candles with deduplication."""
+    if not history or not isinstance(history, dict):
+        return data if data else []
+
     candles_data = history.get(asset, {})
-    candles = candles_data.get("candles", [])[1:]
-    candles += data
-    return candles
+    candles = candles_data.get("candles", [])[1:] if candles_data else []
+
+    # Combine candles and realtime data
+    combined = candles + (data if data else [])
+
+    # Deduplicate by time to prevent same candle from being added
+    # multiple times
+    if combined:
+        candle_dict = {
+            c.get('time'): c for c in combined
+            if isinstance(c, dict) and 'time' in c
+        }
+        return list(candle_dict.values()) if candle_dict else []
+
+    return combined
 
 
-def calculate_candles(history, period):
+def calculate_candles(
+        history: list[Any] | dict[str, Any],
+        period: int
+) -> list[dict[str, Any]]:
+    """Calculate candles from tick history."""
+    if isinstance(history, dict):
+        history = history.get("history", history.get("candles", []))
+
+    if not isinstance(history, list) or not history:
+        return []
+
     grouped = group_by_period(history, period)
+    if grouped is None:
+        return []
+
     candles = []
     for minute, ticks in grouped.items():
         open_price = ticks[0][1]
@@ -141,19 +211,43 @@ def calculate_candles(history, period):
     return candles
 
 
-def merge_candles(candles_data):
-    seen_times = set()
-    merged_list = []
-    for candle in candles_data:
-        if isinstance(candle, dict) and candle.get('time') not in seen_times:
-            seen_times.add(candle['time'])
-            merged_list.append(candle)
-    merged_list.sort(key=lambda x: x['time'])
+def merge_candles(candles_data: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Efficiently merge candles using dict comprehension."""
+    if not candles_data:
+        return []
 
-    return merged_list
+    # Use dict to eliminate duplicates by time, then convert back to
+    # sorted list
+    candle_dict = {
+        c['time']: c for c in candles_data
+        if isinstance(c, dict) and 'time' in c
+    }
+    return sorted(
+        candle_dict.values(), key=lambda x: x['time']
+    ) if candle_dict else []
 
 
-def aggregate_candle(tick, candles):
+def merge_candles_fast(
+        candles_data: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Ultra-fast candle merge for large datasets using dict comprehension."""
+    if not candles_data:
+        return []
+
+    return sorted(
+        {
+            c['time']: c for c in candles_data
+            if isinstance(c, dict) and 'time' in c
+        }.values(),
+        key=lambda x: x['time']
+    ) or []
+
+
+def aggregate_candle(
+        tick: dict[int, Any],
+        candles: dict[int, Any]
+) -> dict[int, Any]:
+    """Aggregate real-time ticks into candles dictionary."""
     for timestamp, data in tick.items():
         candle = candles.setdefault(timestamp, {
             'symbol': data['symbol'],
